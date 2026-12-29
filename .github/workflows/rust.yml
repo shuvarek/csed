@@ -14,9 +14,6 @@ jobs:
       - uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.ref }}
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: latest
       - uses: dtolnay/rust-toolchain@stable
       - name: Build executables
         run: cargo build --release --locked --bins
@@ -38,9 +35,6 @@ jobs:
       - uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.ref }}
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: latest
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
