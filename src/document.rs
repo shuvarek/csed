@@ -5,8 +5,19 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Edit {
-    Insert { offset: usize, text: String },
-    Delete { start: usize, end: usize },
+    Insert {
+        offset: usize,
+        text: String,
+    },
+    Delete {
+        start: usize,
+        end: usize,
+    },
+    Replace {
+        start: usize,
+        end: usize,
+        text: String,
+    },
 }
 
 #[derive(Debug)]
@@ -50,6 +61,15 @@ impl Document {
                 let char_start = byte_to_char(&self.rope, *start)?;
                 let char_end = byte_to_char(&self.rope, *end)?;
                 self.rope.remove(char_start..char_end);
+            }
+            Edit::Replace { start, end, text } => {
+                if start > end {
+                    return Err(format!("invalid replacement range: {start}..{end}"));
+                }
+                let char_start = byte_to_char(&self.rope, *start)?;
+                let char_end = byte_to_char(&self.rope, *end)?;
+                self.rope.remove(char_start..char_end);
+                self.rope.insert(char_start, text);
             }
         }
         self.version += 1;
@@ -149,6 +169,31 @@ mod tests {
     fn empty_text_has_no_lines() {
         assert!(line_byte_ranges("").is_empty());
         assert!(line_byte_range("", 1, 1).is_err());
+    }
+
+    #[test]
+    fn replaces_text_at_byte_offsets() {
+        let mut document = Document::new(PathBuf::from("test.txt"), "AżB");
+        document
+            .apply(&Edit::Replace {
+                start: 1,
+                end: 3,
+                text: "X".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "AXB");
+        assert_eq!(document.version(), 1);
+
+        let error = document
+            .apply(&Edit::Replace {
+                start: 2,
+                end: 1,
+                text: "Y".to_owned(),
+            })
+            .unwrap_err();
+        assert!(error.contains("replacement range"));
+        assert_eq!(document.text(), "AXB");
+        assert_eq!(document.version(), 1);
     }
 
     #[test]
