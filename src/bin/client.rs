@@ -1,4 +1,4 @@
-use csed::document::Edit;
+use csed::document::{line_byte_range, line_byte_ranges, Edit};
 use csed::protocol::{read_message, write_message, ClientMessage, ServerMessage};
 use std::error::Error;
 use std::path::PathBuf;
@@ -103,6 +103,74 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSelector {
+    All,
+    One(usize),
+    Range(usize, usize),
+}
+
+fn parse_line_selector(input: &str) -> Result<LineSelector, String> {
+    if input.is_empty() {
+        return Ok(LineSelector::All);
+    }
+    if let Some((start, end)) = input.split_once(',') {
+        if end.contains(',') {
+            return Err(format!("invalid line selector: {input}"));
+        }
+        let start = start
+            .parse::<usize>()
+            .map_err(|_| format!("invalid line selector: {input}"))?;
+        let end = end
+            .parse::<usize>()
+            .map_err(|_| format!("invalid line selector: {input}"))?;
+        return Ok(LineSelector::Range(start, end));
+    }
+    let line = input
+        .parse::<usize>()
+        .map_err(|_| format!("invalid line selector: {input}"))?;
+    Ok(LineSelector::One(line))
+}
+
+fn display_line(line: &str) -> &str {
+    if let Some(line) = line.strip_suffix('\n') {
+        line.strip_suffix('\r').unwrap_or(line)
+    } else {
+        line
+    }
+}
+
+fn print_lines(content: &str, selector: LineSelector) -> Result<(), String> {
+    let ranges = line_byte_ranges(content);
+    let (start, end) = match selector {
+        LineSelector::All => (1, ranges.len()),
+        LineSelector::One(line) => (line, line),
+        LineSelector::Range(start, end) => (start, end),
+    };
+    if start == 0 || end < start || end > ranges.len() {
+        return Err(format!("invalid line range {start},{end}"));
+    }
+    for (index, (line_start, line_end)) in ranges
+        .iter()
+        .enumerate()
+        .skip(start - 1)
+        .take(end - start + 1)
+    {
+        let line = &content[*line_start..*line_end];
+        println!("{}: {}", index + 1, display_line(line));
+    }
+    Ok(())
+}
+
+fn deletion_range(content: &str, selector: LineSelector) -> Result<(usize, usize), String> {
+    let (start, end) = match selector {
+        LineSelector::One(line) => (line, line),
+        LineSelector::Range(start, end) => (start, end),
+        LineSelector::All => return Err("usage: d <line|start,end>".to_owned()),
+    };
+    line_byte_range(content, start, end)
+}
+
 fn handle_input(
     line: &str,
     state: &mut ClientState,
@@ -147,6 +215,61 @@ fn handle_input(
                 ClientMessage::Open {
                     request_id,
                     path: rest.to_owned(),
+                },
+                state,
+            );
+            true
+        }
+        "p" => {
+            if !state.has_document() {
+                return true;
+            }
+            let selector = match parse_line_selector(rest) {
+                Ok(selector) => selector,
+                Err(error) => {
+                    println!("{error}");
+                    println!("usage: p [line|start,end]");
+                    return true;
+                }
+            };
+            if let Err(error) = print_lines(&state.content, selector) {
+                println!("{error}");
+            }
+            true
+        }
+        "d" => {
+            if !state.has_document() || !state.can_send() {
+                return true;
+            }
+            let selector = match parse_line_selector(rest) {
+                Ok(selector) => selector,
+                Err(error) => {
+                    println!("{error}");
+                    println!("usage: d <line|start,end>");
+                    return true;
+                }
+            };
+            let (start, end) = match deletion_range(&state.content, selector) {
+                Ok(range) => range,
+                Err(error) => {
+                    println!("{error}");
+                    return true;
+                }
+            };
+            let request_id = state.next_request();
+            let base_version = state.version;
+            let document_id = state.document_id.unwrap();
+            state.pending = Some(PendingRequest {
+                request_id,
+                kind: PendingKind::Edit,
+            });
+            send(
+                outgoing,
+                ClientMessage::Edit {
+                    request_id,
+                    document_id,
+                    base_version,
+                    edit: Edit::Delete { start, end },
                 },
                 state,
             );
@@ -369,5 +492,30 @@ fn send(
 }
 
 fn print_help() {
-    println!("commands: open <path> | insert <byte-offset> <text> | delete <start> <end> | save | content | quit");
+    println!("commands: open <path> | insert <byte-offset> <text> | delete <start> <end>");
+    println!("          p [line|start,end] | d <line|start,end> | save | content | quit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{display_line, parse_line_selector, LineSelector};
+
+    #[test]
+    fn parses_line_selectors() {
+        assert_eq!(parse_line_selector("").unwrap(), LineSelector::All);
+        assert_eq!(parse_line_selector("3").unwrap(), LineSelector::One(3));
+        assert_eq!(
+            parse_line_selector("2,4").unwrap(),
+            LineSelector::Range(2, 4)
+        );
+        assert!(parse_line_selector("1,2,3").is_err());
+        assert!(parse_line_selector("x").is_err());
+    }
+
+    #[test]
+    fn strips_line_endings_for_display() {
+        assert_eq!(display_line("abc\n"), "abc");
+        assert_eq!(display_line("abc\r\n"), "abc");
+        assert_eq!(display_line("abc"), "abc");
+    }
 }
