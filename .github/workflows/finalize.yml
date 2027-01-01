@@ -10,7 +10,7 @@ on:
 permissions:
   actions: read
   contents: read
-  pull_requests: read
+  pull-requests: read
 
 concurrency:
   group: csed-final-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
