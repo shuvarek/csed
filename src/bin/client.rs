@@ -6,18 +6,41 @@ use tokio::io::{AsyncBufReadExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cursor {
+    line: usize,
+    column: usize,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self { line: 1, column: 1 }
+    }
+}
+
+impl Cursor {
+    fn at_last_line(content: &str) -> Self {
+        Self {
+            line: line_byte_ranges(content).len().max(1),
+            column: 1,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClientState {
     next_request_id: u64,
     document_id: Option<u64>,
     version: u64,
     content: String,
+    cursor: Cursor,
     pending: Option<PendingRequest>,
 }
 
 struct PendingRequest {
     request_id: u64,
     kind: PendingKind,
+    cursor: Option<Cursor>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,13 +128,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LineSelector {
-    All,
+    Current,
     One(usize),
     Range(usize, usize),
+    All,
 }
 
 fn parse_line_selector(input: &str) -> Result<LineSelector, String> {
-    if input.is_empty() {
+    if input.is_empty() || input == "." {
+        return Ok(LineSelector::Current);
+    }
+    if input == "%" {
         return Ok(LineSelector::All);
     }
     if let Some((start, end)) = input.split_once(',') {
@@ -140,12 +167,29 @@ fn display_line(line: &str) -> &str {
     }
 }
 
-fn print_lines(content: &str, selector: LineSelector) -> Result<(), String> {
+fn clamp_cursor(content: &str, cursor: &mut Cursor) {
     let ranges = line_byte_ranges(content);
+    if ranges.is_empty() {
+        *cursor = Cursor::default();
+        return;
+    }
+    cursor.line = cursor.line.clamp(1, ranges.len());
+    let (start, end) = ranges[cursor.line - 1];
+    let line = display_line(&content[start..end]);
+    let max_column = line.chars().count() + 1;
+    cursor.column = cursor.column.clamp(1, max_column);
+}
+
+fn print_lines(content: &str, selector: LineSelector, current_line: usize) -> Result<(), String> {
+    let ranges = line_byte_ranges(content);
+    if ranges.is_empty() && matches!(selector, LineSelector::All) {
+        return Ok(());
+    }
     let (start, end) = match selector {
-        LineSelector::All => (1, ranges.len()),
+        LineSelector::Current => (current_line, current_line),
         LineSelector::One(line) => (line, line),
         LineSelector::Range(start, end) => (start, end),
+        LineSelector::All => (1, ranges.len()),
     };
     if start == 0 || end < start || end > ranges.len() {
         return Err(format!("invalid line range {start},{end}"));
@@ -162,11 +206,16 @@ fn print_lines(content: &str, selector: LineSelector) -> Result<(), String> {
     Ok(())
 }
 
-fn deletion_range(content: &str, selector: LineSelector) -> Result<(usize, usize), String> {
+fn deletion_range(
+    content: &str,
+    selector: LineSelector,
+    current_line: usize,
+) -> Result<(usize, usize), String> {
     let (start, end) = match selector {
+        LineSelector::Current => (current_line, current_line),
         LineSelector::One(line) => (line, line),
         LineSelector::Range(start, end) => (start, end),
-        LineSelector::All => return Err("usage: d <line|start,end>".to_owned()),
+        LineSelector::All => return Ok((0, content.len())),
     };
     line_byte_range(content, start, end)
 }
@@ -197,27 +246,43 @@ fn insertion_edit(content: &str, offset: usize, text: &str) -> Result<Edit, Stri
     })
 }
 
-fn parse_line_number(input: &str) -> Result<usize, String> {
+fn parse_line_number(input: &str, current_line: usize) -> Result<usize, String> {
     match parse_line_selector(input)? {
+        LineSelector::Current => Ok(current_line),
         LineSelector::One(line) => Ok(line),
         _ => Err(format!("expected a single line: {input}")),
     }
 }
 
+fn looks_like_address(input: &str) -> bool {
+    input == "."
+        || input == "%"
+        || input
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+}
+
 fn parse_line_text(rest: &str) -> Result<(&str, &str), String> {
-    let Some((selector, text)) = rest.split_once(' ') else {
-        return Err("expected a line and text".to_owned());
-    };
-    let selector = selector.trim();
-    let text = text.trim_start();
-    if selector.is_empty() || text.is_empty() {
+    if rest.is_empty() {
         return Err("expected a line and text".to_owned());
     }
-    Ok((selector, text))
+    if let Some((selector, text)) = rest.split_once(' ') {
+        if looks_like_address(selector) {
+            let text = text.trim_start();
+            if text.is_empty() {
+                return Err("expected a line and text".to_owned());
+            }
+            return Ok((selector.trim(), text));
+        }
+    } else if looks_like_address(rest) {
+        return Err("expected a line and text".to_owned());
+    }
+    Ok((".", rest))
 }
 
 fn append_line_edit(content: &str, line: usize, text: &str) -> Result<Edit, String> {
-    if line == 0 {
+    if line == 0 || (content.is_empty() && line == 1) {
         return insertion_edit(content, 0, text);
     }
     let (_, end) = line_byte_range(content, line, line)?;
@@ -232,13 +297,18 @@ fn insert_line_edit(content: &str, line: usize, text: &str) -> Result<Edit, Stri
     insertion_edit(content, start, text)
 }
 
-fn change_line_edit(content: &str, selector: LineSelector, text: &str) -> Result<Edit, String> {
+fn change_line_edit(
+    content: &str,
+    selector: LineSelector,
+    text: &str,
+    current_line: usize,
+) -> Result<Edit, String> {
     let (start, end) = match selector {
-        LineSelector::One(line) => (line, line),
-        LineSelector::Range(start, end) => (start, end),
-        LineSelector::All => return Err("usage: c <line|start,end> <text>".to_owned()),
+        LineSelector::Current => line_byte_range(content, current_line, current_line)?,
+        LineSelector::One(line) => line_byte_range(content, line, line)?,
+        LineSelector::Range(start, end) => line_byte_range(content, start, end)?,
+        LineSelector::All => (0, content.len()),
     };
-    let (start, end) = line_byte_range(content, start, end)?;
     let mut replacement = text.to_owned();
     if (end < content.len() || content[start..end].ends_with('\n')) && !replacement.ends_with('\n')
     {
@@ -281,6 +351,7 @@ fn handle_input(
             state.pending = Some(PendingRequest {
                 request_id,
                 kind: PendingKind::Open,
+                cursor: None,
             });
             send(
                 outgoing,
@@ -296,15 +367,19 @@ fn handle_input(
             if !state.has_document() {
                 return true;
             }
-            let selector = match parse_line_selector(rest) {
-                Ok(selector) => selector,
-                Err(error) => {
-                    println!("{error}");
-                    println!("usage: p [line|start,end]");
-                    return true;
+            let selector = if rest.is_empty() {
+                LineSelector::All
+            } else {
+                match parse_line_selector(rest) {
+                    Ok(selector) => selector,
+                    Err(error) => {
+                        println!("{error}");
+                        println!("usage: p [line|start,end|.|%]");
+                        return true;
+                    }
                 }
             };
-            if let Err(error) = print_lines(&state.content, selector) {
+            if let Err(error) = print_lines(&state.content, selector, state.cursor.line) {
                 println!("{error}");
             }
             true
@@ -317,18 +392,18 @@ fn handle_input(
                 Ok(selector) => selector,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: d <line|start,end>");
+                    println!("usage: d [line|start,end|.|%]");
                     return true;
                 }
             };
-            let (start, end) = match deletion_range(&state.content, selector) {
+            let (start, end) = match deletion_range(&state.content, selector, state.cursor.line) {
                 Ok(range) => range,
                 Err(error) => {
                     println!("{error}");
                     return true;
                 }
             };
-            send_edit(outgoing, state, Edit::Delete { start, end });
+            send_edit(outgoing, state, Edit::Delete { start, end }, None);
             true
         }
         "a" => {
@@ -339,15 +414,15 @@ fn handle_input(
                 Ok(parts) => parts,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: a <line|0> <text>");
+                    println!("usage: a [line|0|.] <text>");
                     return true;
                 }
             };
-            let line = match parse_line_number(selector) {
+            let line = match parse_line_number(selector, state.cursor.line) {
                 Ok(line) => line,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: a <line|0> <text>");
+                    println!("usage: a [line|0|.] <text>");
                     return true;
                 }
             };
@@ -358,7 +433,15 @@ fn handle_input(
                     return true;
                 }
             };
-            send_edit(outgoing, state, edit);
+            let cursor = Cursor {
+                line: if line == 0 || state.content.is_empty() {
+                    1
+                } else {
+                    line + 1
+                },
+                column: 1,
+            };
+            send_edit(outgoing, state, edit, Some(cursor));
             true
         }
         "i" => {
@@ -369,15 +452,15 @@ fn handle_input(
                 Ok(parts) => parts,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: i <line> <text>");
+                    println!("usage: i [line|.] <text>");
                     return true;
                 }
             };
-            let line = match parse_line_number(selector) {
+            let line = match parse_line_number(selector, state.cursor.line) {
                 Ok(line) => line,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: i <line> <text>");
+                    println!("usage: i [line|.] <text>");
                     return true;
                 }
             };
@@ -388,7 +471,8 @@ fn handle_input(
                     return true;
                 }
             };
-            send_edit(outgoing, state, edit);
+            let cursor = Cursor { line, column: 1 };
+            send_edit(outgoing, state, edit, Some(cursor));
             true
         }
         "c" => {
@@ -399,7 +483,7 @@ fn handle_input(
                 Ok(parts) => parts,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: c <line|start,end> <text>");
+                    println!("usage: c [address] <text>");
                     return true;
                 }
             };
@@ -407,18 +491,18 @@ fn handle_input(
                 Ok(selector) => selector,
                 Err(error) => {
                     println!("{error}");
-                    println!("usage: c <line|start,end> <text>");
+                    println!("usage: c [address] <text>");
                     return true;
                 }
             };
-            let edit = match change_line_edit(&state.content, selector, text) {
+            let edit = match change_line_edit(&state.content, selector, text, state.cursor.line) {
                 Ok(edit) => edit,
                 Err(error) => {
                     println!("{error}");
                     return true;
                 }
             };
-            send_edit(outgoing, state, edit);
+            send_edit(outgoing, state, edit, None);
             true
         }
         "w" => {
@@ -431,6 +515,7 @@ fn handle_input(
             state.pending = Some(PendingRequest {
                 request_id,
                 kind: PendingKind::Save,
+                cursor: None,
             });
             send(
                 outgoing,
@@ -489,6 +574,7 @@ impl ClientState {
                 self.document_id = Some(document_id);
                 self.version = version;
                 self.content = content;
+                self.cursor = Cursor::at_last_line(&self.content);
                 self.pending = None;
                 println!("opened document {document_id} at version {version}");
             }
@@ -506,9 +592,14 @@ impl ClientState {
                     println!("received change for an unknown document");
                     return;
                 }
+                let cursor = self.pending.as_ref().and_then(|pending| pending.cursor);
                 match apply_to_string(&mut self.content, &edit) {
                     Ok(()) => {
                         self.version = version;
+                        if let Some(cursor) = cursor {
+                            self.cursor = cursor;
+                        }
+                        clamp_cursor(&self.content, &mut self.cursor);
                         self.pending = None;
                         println!("changed to version {version}");
                     }
@@ -560,13 +651,19 @@ fn apply_to_string(content: &mut String, edit: &Edit) -> Result<(), String> {
     Ok(())
 }
 
-fn send_edit(outgoing: &mpsc::UnboundedSender<ClientMessage>, state: &mut ClientState, edit: Edit) {
+fn send_edit(
+    outgoing: &mpsc::UnboundedSender<ClientMessage>,
+    state: &mut ClientState,
+    edit: Edit,
+    cursor: Option<Cursor>,
+) {
     let request_id = state.next_request();
     let base_version = state.version;
     let document_id = state.document_id.unwrap();
     state.pending = Some(PendingRequest {
         request_id,
         kind: PendingKind::Edit,
+        cursor,
     });
     send(
         outgoing,
@@ -592,22 +689,48 @@ fn send(
 }
 
 fn print_help() {
-    println!("commands: e <path> | a <line|0> <text> | i <line> <text>");
-    println!("          c <line|start,end> <text> | d <line|start,end>");
-    println!("          p [line|start,end] | w | q | h");
+    println!("commands:");
+    println!("  e <path>                 open document");
+    println!("  a [line|0|.] <text>      append after a line (0 = start, . = current)");
+    println!("  i [line|.] <text>        insert before a line (. = current)");
+    println!("  c [address] <text>       replace lines (omitted address = current)");
+    println!("  d [address]              delete lines (omitted address = current)");
+    println!("  p [address]              print all lines, or the given address");
+    println!("  w                        save document");
+    println!("  q                        quit");
+    println!("  h                        show help");
+    println!("addresses: . = current line, N = line N, N,M = inclusive range, % = whole document");
+    println!("cursor starts on the last line at column 1; a/i move to the inserted line");
+    println!("use '.' before text starting with a digit");
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        append_line_edit, change_line_edit, display_line, insert_line_edit, parse_line_selector,
-        LineSelector,
+        append_line_edit, change_line_edit, clamp_cursor, deletion_range, display_line,
+        handle_input, insert_line_edit, parse_line_number, parse_line_selector, parse_line_text,
+        ClientState, Cursor, LineSelector,
     };
     use csed::document::Edit;
+    use csed::protocol::{ClientMessage, ServerMessage};
+    use tokio::sync::mpsc;
+
+    fn take_edit(state: &mut ClientState, command: &str) -> (u64, Edit) {
+        let (outgoing, mut incoming) = mpsc::unbounded_channel();
+        assert!(handle_input(command, state, &outgoing));
+        let message = incoming.try_recv().expect("expected an edit message");
+        let request_id = message.request_id();
+        match message {
+            ClientMessage::Edit { edit, .. } => (request_id, edit),
+            _ => panic!("expected an edit message"),
+        }
+    }
 
     #[test]
     fn parses_line_selectors() {
-        assert_eq!(parse_line_selector("").unwrap(), LineSelector::All);
+        assert_eq!(parse_line_selector("").unwrap(), LineSelector::Current);
+        assert_eq!(parse_line_selector(".").unwrap(), LineSelector::Current);
+        assert_eq!(parse_line_selector("%").unwrap(), LineSelector::All);
         assert_eq!(parse_line_selector("3").unwrap(), LineSelector::One(3));
         assert_eq!(
             parse_line_selector("2,4").unwrap(),
@@ -615,6 +738,89 @@ mod tests {
         );
         assert!(parse_line_selector("1,2,3").is_err());
         assert!(parse_line_selector("x").is_err());
+    }
+
+    #[test]
+    fn parses_optional_addresses_without_eating_text() {
+        assert_eq!(
+            parse_line_text(". hello world").unwrap(),
+            (".", "hello world")
+        );
+        assert_eq!(
+            parse_line_text("4,6 new text").unwrap(),
+            ("4,6", "new text")
+        );
+        assert_eq!(
+            parse_line_text("hello world").unwrap(),
+            (".", "hello world")
+        );
+        assert_eq!(parse_line_text(". 123").unwrap(), (".", "123"));
+        assert!(parse_line_text("123").is_err());
+    }
+
+    #[test]
+    fn current_line_and_whole_document_selectors_are_supported() {
+        let content = "one\ntwo\nthree\n";
+        assert_eq!(
+            deletion_range(content, LineSelector::Current, 2).unwrap(),
+            (4, 8)
+        );
+        assert_eq!(
+            deletion_range(content, LineSelector::All, 2).unwrap(),
+            (0, content.len())
+        );
+        assert_eq!(parse_line_number(".", 2).unwrap(), 2);
+        assert_eq!(parse_line_number("4", 2).unwrap(), 4);
+        assert!(parse_line_number("%", 2).is_err());
+    }
+
+    #[test]
+    fn cursor_is_reset_and_clamped_to_document() {
+        let mut cursor = Cursor {
+            line: 8,
+            column: 20,
+        };
+        clamp_cursor("one\ntwo\n", &mut cursor);
+        assert_eq!(cursor, Cursor { line: 2, column: 4 });
+        clamp_cursor("", &mut cursor);
+        assert_eq!(cursor, Cursor::default());
+    }
+
+    #[test]
+    fn cursor_moves_to_last_line_and_inserted_lines() {
+        let mut state = ClientState::default();
+        let (outgoing, mut incoming) = mpsc::unbounded_channel();
+        assert!(handle_input("e document.txt", &mut state, &outgoing));
+        let request_id = incoming.try_recv().unwrap().request_id();
+        state.handle_server_message(ServerMessage::Opened {
+            request_id,
+            document_id: 1,
+            version: 0,
+            content: "one\ntwo\nthree\n".to_owned(),
+        });
+        assert_eq!(state.cursor, Cursor { line: 3, column: 1 });
+
+        let (request_id, edit) = take_edit(&mut state, "a new");
+        assert_eq!(state.cursor.line, 3);
+        state.handle_server_message(ServerMessage::Changed {
+            request_id,
+            document_id: 1,
+            version: 1,
+            edit,
+        });
+        assert_eq!(state.cursor, Cursor { line: 4, column: 1 });
+        assert_eq!(state.content, "one\ntwo\nthree\nnew");
+
+        let (request_id, edit) = take_edit(&mut state, "i 2 inserted");
+        assert_eq!(state.cursor.line, 4);
+        state.handle_server_message(ServerMessage::Changed {
+            request_id,
+            document_id: 1,
+            version: 2,
+            edit,
+        });
+        assert_eq!(state.cursor, Cursor { line: 2, column: 1 });
+        assert_eq!(state.content, "one\ninserted\ntwo\nthree\nnew");
     }
 
     #[test]
@@ -642,7 +848,7 @@ mod tests {
             }
         );
         assert_eq!(
-            change_line_edit(content, LineSelector::Range(1, 2), "new").unwrap(),
+            change_line_edit(content, LineSelector::Range(1, 2), "new", 1).unwrap(),
             Edit::Replace {
                 start: 0,
                 end: 8,
@@ -662,7 +868,7 @@ mod tests {
             }
         );
         assert_eq!(
-            change_line_edit(content, LineSelector::One(2), "new").unwrap(),
+            change_line_edit(content, LineSelector::One(2), "new", 1).unwrap(),
             Edit::Replace {
                 start: 4,
                 end: 7,
