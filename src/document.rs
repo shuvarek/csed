@@ -447,9 +447,7 @@ mod tests {
     #[test]
     fn deleting_unterminated_final_line_preserves_no_final_newline() {
         let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
-        document
-            .apply(&Edit::DeleteLine { line: 1 })
-            .unwrap();
+        document.apply(&Edit::DeleteLine { line: 1 }).unwrap();
         assert_eq!(document.text(), "one");
 
         let mut crlf = Document::new(PathBuf::from("test.txt"), "one\r\ntwo");
