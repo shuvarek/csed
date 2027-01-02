@@ -1,6 +1,6 @@
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, Range};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -16,6 +16,21 @@ pub enum Edit {
     Replace {
         start: usize,
         end: usize,
+        text: String,
+    },
+    /// Insert one line after the given zero-based line address.
+    /// An address of 0 inserts before the first line; len_lines inserts at EOF.
+    InsertLine {
+        after: usize,
+        text: String,
+    },
+    /// Delete the line at the given zero-based index.
+    DeleteLine {
+        line: usize,
+    },
+    /// Replace the content of the line at the given zero-based index.
+    ReplaceLine {
+        line: usize,
         text: String,
     },
 }
@@ -71,8 +86,108 @@ impl Document {
                 self.rope.remove(char_start..char_end);
                 self.rope.insert(char_start, text);
             }
+            Edit::InsertLine { after, text } => self.insert_line(*after, text)?,
+            Edit::DeleteLine { line } => self.delete_line(*line)?,
+            Edit::ReplaceLine { line, text } => self.replace_line(*line, text)?,
         }
         self.version += 1;
+        Ok(())
+    }
+
+    /// Number of logical text lines. Ropey's trailing empty line after a
+    /// final newline is not counted as an additional document line.
+    fn line_count(&self) -> usize {
+        let char_count = self.rope.len_chars();
+        if char_count == 0 {
+            return 0;
+        }
+
+        let rope_line_count = self.rope.len_lines();
+        if self.rope.char(char_count - 1) == '\n' {
+            rope_line_count - 1
+        } else {
+            rope_line_count
+        }
+    }
+
+    fn line_char_range(&self, line: usize) -> Result<Range<usize>, String> {
+        let line_count = self.line_count();
+        if line >= line_count {
+            return Err(format!(
+                "line {line} out of range (document has {line_count} lines)"
+            ));
+        }
+
+        let start = self.rope.line_to_char(line);
+        let end = if line + 1 < self.rope.len_lines() {
+            self.rope.line_to_char(line + 1)
+        } else {
+            self.rope.len_chars()
+        };
+
+        Ok(start..end)
+    }
+
+    fn validate_line_text(text: &str) -> Result<(), String> {
+        if text.contains('\n') {
+            return Err("line text must not contain a newline character".to_owned());
+        }
+        Ok(())
+    }
+
+    fn insert_line(&mut self, after: usize, text: &str) -> Result<(), String> {
+        Self::validate_line_text(text)?;
+
+        let line_count = self.line_count();
+        if after > line_count {
+            return Err(format!(
+                "line insertion position {after} out of range (0..={line_count})"
+            ));
+        }
+
+        let char_offset = if after < line_count {
+            self.rope.line_to_char(after)
+        } else {
+            self.rope.len_chars()
+        };
+
+        let needs_separator = after == line_count
+            && self.rope.len_chars() > 0
+            && self.rope.char(self.rope.len_chars() - 1) != '\n';
+
+        let mut inserted_text = String::new();
+        if needs_separator {
+            inserted_text.push('\n');
+        }
+        inserted_text.push_str(text);
+        inserted_text.push('\n');
+
+        self.rope.insert(char_offset, &inserted_text);
+        Ok(())
+    }
+
+    fn delete_line(&mut self, line: usize) -> Result<(), String> {
+        let range = self.line_char_range(line)?;
+        self.rope.remove(range);
+        Ok(())
+    }
+
+    fn replace_line(&mut self, line: usize, text: &str) -> Result<(), String> {
+        Self::validate_line_text(text)?;
+
+        let range = self.line_char_range(line)?;
+        let old_line = self.rope.slice(range.clone()).to_string();
+        let line_ending = if old_line.ends_with("\r\n") {
+            "\r\n"
+        } else if old_line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+
+        let replacement = format!("{text}{line_ending}");
+        self.rope.remove(range.clone());
+        self.rope.insert(range.start, &replacement);
         Ok(())
     }
 }
@@ -214,5 +329,124 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("UTF-8"));
         assert_eq!(document.text(), "AżB");
+    }
+
+    #[test]
+    fn inserts_lines_at_the_beginning_and_end() {
+        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
+
+        document
+            .apply(&Edit::InsertLine {
+                after: 0,
+                text: "zero".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "zero\none\ntwo");
+        assert_eq!(document.version(), 1);
+
+        document
+            .apply(&Edit::InsertLine {
+                after: 3,
+                text: "three".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "zero\none\ntwo\nthree\n");
+        assert_eq!(document.version(), 2);
+    }
+
+    #[test]
+    fn replaces_and_deletes_lines() {
+        let mut document =
+            Document::new(PathBuf::from("test.txt"), "one\ntwo\nthree\n");
+
+        document
+            .apply(&Edit::ReplaceLine {
+                line: 1,
+                text: "TWO".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "one\nTWO\nthree\n");
+
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        assert_eq!(document.text(), "TWO\nthree\n");
+
+        document.apply(&Edit::DeleteLine { line: 1 }).unwrap();
+        assert_eq!(document.text(), "TWO\n");
+
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        assert_eq!(document.text(), "");
+    }
+
+    #[test]
+    fn line_edits_work_with_unicode_and_crlf() {
+        let mut document =
+            Document::new(PathBuf::from("test.txt"), "pierwsza\r\nżółta\r\nostatnia");
+
+        document
+            .apply(&Edit::ReplaceLine {
+                line: 1,
+                text: "zielona".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "pierwsza\r\nzielona\r\nostatnia");
+
+        document
+            .apply(&Edit::InsertLine {
+                after: 1,
+                text: "nowa".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(
+            document.text(),
+            "pierwsza\r\nzielona\r\nnowa\nostatnia"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_line_edits_without_changing_document() {
+        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
+
+        let error = document
+            .apply(&Edit::InsertLine {
+                after: 3,
+                text: "three".to_owned(),
+            })
+            .unwrap_err();
+        assert!(error.contains("insertion position"));
+        assert_eq!(document.text(), "one\ntwo");
+        assert_eq!(document.version(), 0);
+
+        let error = document
+            .apply(&Edit::DeleteLine { line: 2 })
+            .unwrap_err();
+        assert!(error.contains("out of range"));
+        assert_eq!(document.text(), "one\ntwo");
+        assert_eq!(document.version(), 0);
+
+        let error = document
+            .apply(&Edit::ReplaceLine {
+                line: 0,
+                text: "bad\nline".to_owned(),
+            })
+            .unwrap_err();
+        assert!(error.contains("newline"));
+        assert_eq!(document.text(), "one\ntwo");
+        assert_eq!(document.version(), 0);
+    }
+
+    #[test]
+    fn inserts_and_deletes_lines_in_empty_document() {
+        let mut document = Document::new(PathBuf::from("test.txt"), "");
+
+        document
+            .apply(&Edit::InsertLine {
+                after: 0,
+                text: "first".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "first\n");
+
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        assert_eq!(document.text(), "");
     }
 }
