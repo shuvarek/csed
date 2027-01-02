@@ -180,9 +180,7 @@ async fn reopens_same_inode_and_applies_line_edits_over_tcp() {
     tokio::fs::write(&path, "first\nsecond").await.unwrap();
     tokio::fs::hard_link(&path, &alias).await.unwrap();
 
-    let (server, addr) = Server::bind("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let (server, addr) = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let server_task = tokio::spawn(server.run());
     let stream = TcpStream::connect(addr).await.unwrap();
     let (read_half, write_half) = stream.into_split();
@@ -314,7 +312,10 @@ async fn reopens_same_inode_and_applies_line_edits_over_tcp() {
             version: 2,
         } if id == document_id
     ));
-    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "zero\nfirst");
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "zero\nfirst"
+    );
     assert_eq!(
         tokio::fs::read_to_string(&alias).await.unwrap(),
         "zero\nfirst"
@@ -322,4 +323,3 @@ async fn reopens_same_inode_and_applies_line_edits_over_tcp() {
 
     server_task.abort();
 }
-
