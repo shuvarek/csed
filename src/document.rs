@@ -110,7 +110,9 @@ impl Document {
     fn line_char_range(&self, line: usize) -> Result<Range<usize>, String> {
         let count = self.line_count();
         if line >= count {
-            return Err(format!("line {line} out of range (document has {count} lines)"));
+            return Err(format!(
+                "line {line} out of range (document has {count} lines)"
+            ));
         }
         let start = self.rope.line_to_char(line);
         let end = if line + 1 < self.rope.len_lines() {
@@ -163,7 +165,9 @@ impl Document {
         Self::validate_line_text(text)?;
         let count = self.line_count();
         if at > count {
-            return Err(format!("line insertion position {at} out of range (0..={count})"));
+            return Err(format!(
+                "line insertion position {at} out of range (0..={count})"
+            ));
         }
 
         let char_offset = if at < count {
@@ -178,9 +182,15 @@ impl Document {
         let inserted = if at < count {
             format!("{text}{ending}")
         } else if char_count == 0 {
-            text.to_owned()
+            if text.is_empty() {
+                ending.to_owned()
+            } else {
+                text.to_owned()
+            }
         } else if ends_with_newline {
             format!("{text}{ending}")
+        } else if text.is_empty() {
+            format!("{ending}{ending}")
         } else {
             format!("{ending}{text}")
         };
@@ -191,7 +201,25 @@ impl Document {
 
     fn delete_line(&mut self, line: usize) -> Result<(), String> {
         let range = self.line_char_range(line)?;
-        self.rope.remove(range);
+        let line_count = self.line_count();
+        let char_count = self.rope.len_chars();
+
+        // If the final line has no terminator, remove its preceding separator
+        // too. This preserves the document's lack of a final newline.
+        let mut start = range.start;
+        if line + 1 == line_count
+            && range.end == char_count
+            && char_count > 0
+            && self.rope.char(char_count - 1) != '\n'
+            && line > 0
+        {
+            start -= 1; // preceding LF
+            if start > 0 && self.rope.char(start - 1) == '\r' {
+                start -= 1; // preceding CR in CRLF
+            }
+        }
+
+        self.rope.remove(start..range.end);
         Ok(())
     }
 
@@ -256,10 +284,17 @@ mod tests {
     #[test]
     fn inserts_and_deletes_text() {
         let mut document = Document::new(PathBuf::from("test.txt"), "ac");
-        document.apply(&Edit::Insert { offset: 1, text: "b".into() }).unwrap();
+        document
+            .apply(&Edit::Insert {
+                offset: 1,
+                text: "b".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "abc");
         assert_eq!(document.version(), 1);
-        document.apply(&Edit::Delete { start: 1, end: 2 }).unwrap();
+        document
+            .apply(&Edit::Delete { start: 1, end: 2 })
+            .unwrap();
         assert_eq!(document.text(), "ac");
         assert_eq!(document.version(), 2);
     }
@@ -267,9 +302,16 @@ mod tests {
     #[test]
     fn edits_unicode_at_byte_offsets() {
         let mut document = Document::new(PathBuf::from("test.txt"), "AżB");
-        document.apply(&Edit::Insert { offset: 3, text: "X".into() }).unwrap();
+        document
+            .apply(&Edit::Insert {
+                offset: 3,
+                text: "X".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "AżXB");
-        document.apply(&Edit::Delete { start: 1, end: 3 }).unwrap();
+        document
+            .apply(&Edit::Delete { start: 1, end: 3 })
+            .unwrap();
         assert_eq!(document.text(), "AXB");
     }
 
@@ -298,10 +340,22 @@ mod tests {
     #[test]
     fn replaces_text_at_byte_offsets() {
         let mut document = Document::new(PathBuf::from("test.txt"), "AżB");
-        document.apply(&Edit::Replace { start: 1, end: 3, text: "X".into() }).unwrap();
+        document
+            .apply(&Edit::Replace {
+                start: 1,
+                end: 3,
+                text: "X".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "AXB");
         assert_eq!(document.version(), 1);
-        let error = document.apply(&Edit::Replace { start: 2, end: 1, text: "Y".into() }).unwrap_err();
+        let error = document
+            .apply(&Edit::Replace {
+                start: 2,
+                end: 1,
+                text: "Y".into(),
+            })
+            .unwrap_err();
         assert!(error.contains("replacement range"));
         assert_eq!(document.text(), "AXB");
         assert_eq!(document.version(), 1);
@@ -310,11 +364,18 @@ mod tests {
     #[test]
     fn rejects_split_unicode_characters() {
         let mut document = Document::new(PathBuf::from("test.txt"), "AżB");
-        let error = document.apply(&Edit::Delete { start: 1, end: 2 }).unwrap_err();
+        let error = document
+            .apply(&Edit::Delete { start: 1, end: 2 })
+            .unwrap_err();
         assert!(error.contains("UTF-8"));
         assert_eq!(document.text(), "AżB");
         assert_eq!(document.version(), 0);
-        let error = document.apply(&Edit::Insert { offset: 2, text: "X".into() }).unwrap_err();
+        let error = document
+            .apply(&Edit::Insert {
+                offset: 2,
+                text: "X".into(),
+            })
+            .unwrap_err();
         assert!(error.contains("UTF-8"));
         assert_eq!(document.text(), "AżB");
     }
@@ -322,58 +383,156 @@ mod tests {
     #[test]
     fn inserts_lines_at_beginning_middle_and_end_without_forcing_final_newline() {
         let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
-        document.apply(&Edit::InsertLine { at: 0, text: "zero".into() }).unwrap();
+        document
+            .apply(&Edit::InsertLine {
+                at: 0,
+                text: "zero".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "zero\none\ntwo");
-        document.apply(&Edit::InsertLine { at: 1, text: "between".into() }).unwrap();
+        document
+            .apply(&Edit::InsertLine {
+                at: 1,
+                text: "between".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "zero\nbetween\none\ntwo");
-        document.apply(&Edit::InsertLine { at: 4, text: "last".into() }).unwrap();
+        document
+            .apply(&Edit::InsertLine {
+                at: 4,
+                text: "last".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "zero\nbetween\none\ntwo\nlast");
         assert_eq!(document.version(), 3);
     }
 
     #[test]
+    fn inserts_empty_lines_in_empty_and_unterminated_documents() {
+        let mut empty = Document::new(PathBuf::from("test.txt"), "");
+        empty
+            .apply(&Edit::InsertLine {
+                at: 0,
+                text: "".into(),
+            })
+            .unwrap();
+        assert_eq!(empty.text(), "\n");
+        assert_eq!(empty.line_count(), 1);
+
+        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
+        document
+            .apply(&Edit::InsertLine {
+                at: 2,
+                text: "".into(),
+            })
+            .unwrap();
+        assert_eq!(document.text(), "one\ntwo\n\n");
+        assert_eq!(document.line_count(), 3);
+    }
+
+    #[test]
     fn replaces_and_deletes_lines() {
-        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo\nthree\n");
-        document.apply(&Edit::ReplaceLine { line: 1, text: "TWO".into() }).unwrap();
+        let mut document =
+            Document::new(PathBuf::from("test.txt"), "one\ntwo\nthree\n");
+        document
+            .apply(&Edit::ReplaceLine {
+                line: 1,
+                text: "TWO".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "one\nTWO\nthree\n");
-        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        document
+            .apply(&Edit::DeleteLine { line: 0 })
+            .unwrap();
         assert_eq!(document.text(), "TWO\nthree\n");
-        document.apply(&Edit::DeleteLine { line: 1 }).unwrap();
+        document
+            .apply(&Edit::DeleteLine { line: 1 })
+            .unwrap();
         assert_eq!(document.text(), "TWO\n");
-        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        document
+            .apply(&Edit::DeleteLine { line: 0 })
+            .unwrap();
         assert_eq!(document.text(), "");
     }
 
     #[test]
+    fn deleting_unterminated_final_line_preserves_no_final_newline() {
+        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
+        document
+            .apply(&Edit::DeleteLine { line: 1 })
+            .unwrap();
+        assert_eq!(document.text(), "one");
+
+        let mut crlf = Document::new(PathBuf::from("test.txt"), "one\r\ntwo");
+        crlf.apply(&Edit::DeleteLine { line: 1 }).unwrap();
+        assert_eq!(crlf.text(), "one");
+    }
+
+    #[test]
     fn line_edits_work_with_unicode_and_crlf() {
-        let mut document = Document::new(PathBuf::from("test.txt"), "pierwsza\r\nżółta\r\nostatnia");
-        document.apply(&Edit::ReplaceLine { line: 1, text: "zielona".into() }).unwrap();
+        let mut document = Document::new(
+            PathBuf::from("test.txt"),
+            "pierwsza\r\nżółta\r\nostatnia",
+        );
+        document
+            .apply(&Edit::ReplaceLine {
+                line: 1,
+                text: "zielona".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "pierwsza\r\nzielona\r\nostatnia");
-        document.apply(&Edit::InsertLine { at: 2, text: "nowa".into() }).unwrap();
-        assert_eq!(document.text(), "pierwsza\r\nzielona\r\nnowa\r\nostatnia");
+        document
+            .apply(&Edit::InsertLine {
+                at: 2,
+                text: "nowa".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            document.text(),
+            "pierwsza\r\nzielona\r\nnowa\r\nostatnia"
+        );
     }
 
     #[test]
     fn inserts_and_deletes_lines_in_empty_document() {
         let mut document = Document::new(PathBuf::from("test.txt"), "");
-        document.apply(&Edit::InsertLine { at: 0, text: "first".into() }).unwrap();
+        document
+            .apply(&Edit::InsertLine {
+                at: 0,
+                text: "first".into(),
+            })
+            .unwrap();
         assert_eq!(document.text(), "first");
-        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
+        document
+            .apply(&Edit::DeleteLine { line: 0 })
+            .unwrap();
         assert_eq!(document.text(), "");
     }
 
     #[test]
     fn rejects_invalid_line_edits_without_changing_document() {
         let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo");
-        let error = document.apply(&Edit::InsertLine { at: 3, text: "three".into() }).unwrap_err();
+        let error = document
+            .apply(&Edit::InsertLine {
+                at: 3,
+                text: "three".into(),
+            })
+            .unwrap_err();
         assert!(error.contains("insertion position"));
         assert_eq!(document.text(), "one\ntwo");
         assert_eq!(document.version(), 0);
-        let error = document.apply(&Edit::DeleteLine { line: 2 }).unwrap_err();
+        let error = document
+            .apply(&Edit::DeleteLine { line: 2 })
+            .unwrap_err();
         assert!(error.contains("out of range"));
         assert_eq!(document.text(), "one\ntwo");
         assert_eq!(document.version(), 0);
-        let error = document.apply(&Edit::ReplaceLine { line: 0, text: "bad\nline".into() }).unwrap_err();
+        let error = document
+            .apply(&Edit::ReplaceLine {
+                line: 0,
+                text: "bad\nline".into(),
+            })
+            .unwrap_err();
         assert!(error.contains("newline"));
         assert_eq!(document.text(), "one\ntwo");
         assert_eq!(document.version(), 0);
