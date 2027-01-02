@@ -171,3 +171,155 @@ async fn refuses_non_loopback_bind_address() {
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[tokio::test]
+async fn reopens_same_inode_and_applies_line_edits_over_tcp() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("document.txt");
+    let alias = directory.path().join("document-alias.txt");
+    tokio::fs::write(&path, "first\nsecond").await.unwrap();
+    tokio::fs::hard_link(&path, &alias).await.unwrap();
+
+    let (server, addr) = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let server_task = tokio::spawn(server.run());
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    write_message(
+        &mut writer,
+        &ClientMessage::Open {
+            request_id: 1,
+            path: path.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let opened = read_message::<_, ServerMessage>(&mut reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let (document_id, version) = match opened {
+        ServerMessage::Opened {
+            document_id,
+            version,
+            content,
+            ..
+        } => {
+            assert_eq!(content, "first\nsecond");
+            (document_id, version)
+        }
+        other => panic!("expected Opened response, got {other:?}"),
+    };
+    assert_eq!(version, 0);
+
+    write_message(
+        &mut writer,
+        &ClientMessage::Edit {
+            request_id: 2,
+            document_id,
+            base_version: version,
+            edit: Edit::InsertLine {
+                at: 0,
+                text: "zero".to_owned(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let changed = read_message::<_, ServerMessage>(&mut reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        changed,
+        ServerMessage::Changed {
+            request_id: 2,
+            document_id: id,
+            version: 1,
+            edit: Edit::InsertLine { at: 0, .. },
+        } if id == document_id
+    ));
+
+    write_message(
+        &mut writer,
+        &ClientMessage::Open {
+            request_id: 3,
+            path: alias.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let reopened = read_message::<_, ServerMessage>(&mut reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reopened,
+        ServerMessage::Opened {
+            request_id: 3,
+            document_id: id,
+            version: 1,
+            content,
+        } if id == document_id && content == "zero\nfirst\nsecond"
+    ));
+
+    write_message(
+        &mut writer,
+        &ClientMessage::Edit {
+            request_id: 4,
+            document_id,
+            base_version: 1,
+            edit: Edit::DeleteLine { line: 2 },
+        },
+    )
+    .await
+    .unwrap();
+    let changed = read_message::<_, ServerMessage>(&mut reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        changed,
+        ServerMessage::Changed {
+            request_id: 4,
+            document_id: id,
+            version: 2,
+            edit: Edit::DeleteLine { line: 2 },
+        } if id == document_id
+    ));
+
+    write_message(
+        &mut writer,
+        &ClientMessage::Save {
+            request_id: 5,
+            document_id,
+            base_version: 2,
+        },
+    )
+    .await
+    .unwrap();
+    let saved = read_message::<_, ServerMessage>(&mut reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        saved,
+        ServerMessage::Saved {
+            request_id: 5,
+            document_id: id,
+            version: 2,
+        } if id == document_id
+    ));
+    assert_eq!(
+        tokio::fs::read_to_string(&path).await.unwrap(),
+        "zero\nfirst"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&alias).await.unwrap(),
+        "zero\nfirst"
+    );
+
+    server_task.abort();
+}
