@@ -292,9 +292,7 @@ mod tests {
             .unwrap();
         assert_eq!(document.text(), "abc");
         assert_eq!(document.version(), 1);
-        document
-            .apply(&Edit::Delete { start: 1, end: 2 })
-            .unwrap();
+        document.apply(&Edit::Delete { start: 1, end: 2 }).unwrap();
         assert_eq!(document.text(), "ac");
         assert_eq!(document.version(), 2);
     }
@@ -309,9 +307,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(document.text(), "AżXB");
-        document
-            .apply(&Edit::Delete { start: 1, end: 3 })
-            .unwrap();
+        document.apply(&Edit::Delete { start: 1, end: 3 }).unwrap();
         assert_eq!(document.text(), "AXB");
     }
 
@@ -432,8 +428,7 @@ mod tests {
 
     #[test]
     fn replaces_and_deletes_lines() {
-        let mut document =
-            Document::new(PathBuf::from("test.txt"), "one\ntwo\nthree\n");
+        let mut document = Document::new(PathBuf::from("test.txt"), "one\ntwo\nthree\n");
         document
             .apply(&Edit::ReplaceLine {
                 line: 1,
@@ -441,17 +436,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(document.text(), "one\nTWO\nthree\n");
-        document
-            .apply(&Edit::DeleteLine { line: 0 })
-            .unwrap();
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
         assert_eq!(document.text(), "TWO\nthree\n");
-        document
-            .apply(&Edit::DeleteLine { line: 1 })
-            .unwrap();
+        document.apply(&Edit::DeleteLine { line: 1 }).unwrap();
         assert_eq!(document.text(), "TWO\n");
-        document
-            .apply(&Edit::DeleteLine { line: 0 })
-            .unwrap();
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
         assert_eq!(document.text(), "");
     }
 
@@ -470,10 +459,8 @@ mod tests {
 
     #[test]
     fn line_edits_work_with_unicode_and_crlf() {
-        let mut document = Document::new(
-            PathBuf::from("test.txt"),
-            "pierwsza\r\nżółta\r\nostatnia",
-        );
+        let mut document =
+            Document::new(PathBuf::from("test.txt"), "pierwsza\r\nżółta\r\nostatnia");
         document
             .apply(&Edit::ReplaceLine {
                 line: 1,
@@ -487,10 +474,7 @@ mod tests {
                 text: "nowa".into(),
             })
             .unwrap();
-        assert_eq!(
-            document.text(),
-            "pierwsza\r\nzielona\r\nnowa\r\nostatnia"
-        );
+        assert_eq!(document.text(), "pierwsza\r\nzielona\r\nnowa\r\nostatnia");
     }
 
     #[test]
@@ -503,9 +487,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(document.text(), "first");
-        document
-            .apply(&Edit::DeleteLine { line: 0 })
-            .unwrap();
+        document.apply(&Edit::DeleteLine { line: 0 }).unwrap();
         assert_eq!(document.text(), "");
     }
 
@@ -521,9 +503,7 @@ mod tests {
         assert!(error.contains("insertion position"));
         assert_eq!(document.text(), "one\ntwo");
         assert_eq!(document.version(), 0);
-        let error = document
-            .apply(&Edit::DeleteLine { line: 2 })
-            .unwrap_err();
+        let error = document.apply(&Edit::DeleteLine { line: 2 }).unwrap_err();
         assert!(error.contains("out of range"));
         assert_eq!(document.text(), "one\ntwo");
         assert_eq!(document.version(), 0);
